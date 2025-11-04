@@ -1,0 +1,28 @@
+# Core
+pandas>=2.0
+numpy>=1.24
+scikit-learn>=1.2
+rapidfuzz>=3.7
+ijson>=3.2
+bz2file>=0.98
+requests>=2.31
+python-slugify>=8.0
+
+# Graph & triples
+rdflib>=7.0
+SPARQLWrapper>=2.0
+networkx>=3.2
+
+# Embeddings (KG & text)
+pykeen>=1.10
+torch>=2.1
+transformers>=4.44
+sentence-transformers>=3.0
+faiss-cpu>=1.8
+
+# NLG evaluation
+sacrebleu>=2.4
+rouge-score>=0.1.2
+
+# Language detection (optional)
+langdetect>=1.0.9
