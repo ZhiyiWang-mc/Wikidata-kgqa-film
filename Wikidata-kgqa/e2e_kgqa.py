@@ -3,6 +3,7 @@
 import argparse, json, re, os
 from pathlib import Path
 
+from tqdm import tqdm
 import pandas as pd
 import numpy as np
 import torch
@@ -28,10 +29,13 @@ except Exception:
 def select_device(name: str) -> str:
     """Select inference device: 'auto' | 'cuda' | 'cpu'"""
     if name == 'auto':
+        if torch.cuda.is_available():
+            print(f'[info] Using CUDA device: {torch.cuda.get_device_name(0)}')
         return 'cuda' if torch.cuda.is_available() else 'cpu'
     if name == 'cuda' and not torch.cuda.is_available():
         print('[warn] CUDA not available, falling back to CPU.')
         return 'cpu'
+    print(f'[info] Using device: {name}')
     return name
 
 
@@ -174,53 +178,145 @@ def load_text_corpus(text_path: Path):
     return df
 
 
+# def retrieve(df_text, encoder, q, k=6):
+#     if encoder is None:
+#         key = q.replace('《', '').replace('》', '').strip()
+#         mask = df_text['txt'].str.contains(key[:4], na=False) if len(key) >= 4 else df_text['txt'].str.contains(key, na=False)
+#         scores = mask.astype(int).to_numpy()
+#         idx = np.argsort(-scores)[:k]
+#         return df_text.iloc[idx]
+
+#     if 'embs' not in df_text.attrs:
+#         M = encoder.encode(
+#             df_text['txt'].tolist(),
+#             batch_size=256,
+#             show_progress_bar=False,
+#             normalize_embeddings=True
+#         )
+#         df_text.attrs['embs'] = M.astype(np.float32)
+
+#     qv = encoder.encode([q], normalize_embeddings=True)[0].astype(np.float32)
+#     embs = df_text.attrs['embs']  # (N, d)
+#     sims = embs @ qv              # 余弦已归一化，点积即相似度
+#     idx = np.argsort(-sims)[:k]
+#     return df_text.iloc[idx]
+
+
+# def retrieve_with_transe(df_text, encoder, q, k, h_qid, pid,
+#                          E=None, R=None, ent2id=None, rel2id=None):
+#     # 先按 (h,r) 过滤，极大降噪
+#     dfc = df_text
+#     if h_qid: dfc = dfc[dfc['h'] == h_qid]
+#     if pid:   dfc = dfc[dfc['r'] == pid]
+#     if len(dfc) == 0:
+#         base_top = retrieve(df_text, encoder, q, k=max(k*3, k))
+#         return base_top.iloc[:k]
+
+#     base_top = retrieve(dfc, encoder, q, k=max(k*3, k))
+
+#     # 用 TransE 对 (h,r,t) 合理性重排
+#     if E is not None and ent2id is not None and rel2id is not None and h_qid and pid:
+#         scores = []
+#         for _, row in base_top.iterrows():
+#             t = row['t']
+#             s = tr_score_ids(E, R, ent2id, rel2id, h_qid, pid, t)
+#             scores.append(s)
+#         order = np.argsort(scores)[:k]
+#         return base_top.iloc[order]
+#     else:
+#         return base_top.iloc[:k]
 def retrieve(df_text, encoder, q, k=6):
+    # 空表直接返回空
+    if df_text is None or len(df_text) == 0:
+        return df_text.iloc[:0]
+
+    # 规则检索分支（无编码器）
     if encoder is None:
         key = q.replace('《', '').replace('》', '').strip()
-        mask = df_text['txt'].str.contains(key[:4], na=False) if len(key) >= 4 else df_text['txt'].str.contains(key, na=False)
+        if len(key) >= 4:
+            mask = df_text['txt'].str.contains(key[:4], na=False, regex=False)
+        else:
+            mask = df_text['txt'].str.contains(key, na=False, regex=False)
         scores = mask.astype(int).to_numpy()
-        idx = np.argsort(-scores)[:k]
+        if scores.size == 0:
+            return df_text.iloc[:0]
+        k_eff = min(k, scores.size)
+        idx = np.argsort(-scores)[:k_eff].astype(int, copy=False)
         return df_text.iloc[idx]
 
-    if 'embs' not in df_text.attrs:
+    # —— 下面是向量检索分支 ——
+    # 确保缓存与当前 df 对齐；不对齐则重算
+    embs = df_text.attrs.get('embs', None)
+    need_rebuild = (
+        embs is None
+        or not hasattr(embs, 'shape')
+        or embs.shape[0] != len(df_text)
+    )
+    if need_rebuild:
+        texts = df_text['txt'].fillna('').astype(str).tolist()
+        if not texts:
+            return df_text.iloc[:0]
         M = encoder.encode(
-            df_text['txt'].tolist(),
+            texts,
             batch_size=256,
             show_progress_bar=False,
             normalize_embeddings=True
         )
-        df_text.attrs['embs'] = M.astype(np.float32)
+        embs = np.asarray(M, dtype=np.float32)
+        df_text.attrs['embs'] = embs  # 缓存与当前 df 对齐
 
+    # 编码查询并计算相似度
     qv = encoder.encode([q], normalize_embeddings=True)[0].astype(np.float32)
-    embs = df_text.attrs['embs']  # (N, d)
-    sims = embs @ qv              # 余弦已归一化，点积即相似度
-    idx = np.argsort(-sims)[:k]
+    sims = embs @ qv  # (N,)
+
+    # 保险：若仍然不对齐（极少见），再重算一次以当前 df 为准
+    if sims.shape[0] != len(df_text):
+        texts = df_text['txt'].fillna('').astype(str).tolist()
+        if not texts:
+            return df_text.iloc[:0]
+        M = encoder.encode(
+            texts,
+            batch_size=256,
+            show_progress_bar=False,
+            normalize_embeddings=True
+        )
+        embs = np.asarray(M, dtype=np.float32)
+        df_text.attrs['embs'] = embs
+        sims = embs @ qv
+
+    k_eff = min(k, sims.shape[0])
+    idx = np.argsort(-sims)[:k_eff].astype(int, copy=False)
     return df_text.iloc[idx]
 
 
 def retrieve_with_transe(df_text, encoder, q, k, h_qid, pid,
                          E=None, R=None, ent2id=None, rel2id=None):
-    # 先按 (h,r) 过滤，极大降噪
+    # 先按 (h,r) 过滤
     dfc = df_text
     if h_qid: dfc = dfc[dfc['h'] == h_qid]
     if pid:   dfc = dfc[dfc['r'] == pid]
+
     if len(dfc) == 0:
         base_top = retrieve(df_text, encoder, q, k=max(k*3, k))
-        return base_top.iloc[:k]
+        return base_top.iloc[:min(k, len(base_top))]
+
+    # 关键：copy() 防止继承父表 attrs['embs']（长度不匹配）
+    dfc = dfc.copy()
 
     base_top = retrieve(dfc, encoder, q, k=max(k*3, k))
 
-    # 用 TransE 对 (h,r,t) 合理性重排
-    if E is not None and ent2id is not None and rel2id is not None and h_qid and pid:
+    # 用 TransE 进行重排（若资源齐全）
+    if (E is not None) and (ent2id is not None) and (rel2id is not None) and h_qid and pid and (len(base_top) > 0):
         scores = []
         for _, row in base_top.iterrows():
             t = row['t']
             s = tr_score_ids(E, R, ent2id, rel2id, h_qid, pid, t)
             scores.append(s)
-        order = np.argsort(scores)[:k]
+        order = np.argsort(scores)[:min(k, len(scores))]
         return base_top.iloc[order]
     else:
-        return base_top.iloc[:k]
+        return base_top.iloc[:min(k, len(base_top))]
+
 
 # =========================
 # Clean + fallback extract
@@ -323,7 +419,7 @@ def main():
     ap.add_argument('--emb-dir', default='data/emb', help='TransE 向量目录')
 
     # Device & precision options
-    ap.add_argument('--device', choices=['auto', 'cuda', 'cpu'], default='auto', help='推理设备')
+    ap.add_argument('--device', choices=['auto', 'cuda', 'cpu'], default='cuda', help='推理设备')
     ap.add_argument('--amp', choices=['off', 'fp16', 'bf16'], default='fp16', help='CUDA 下使用的混合精度')
 
     args = ap.parse_args()
@@ -384,8 +480,10 @@ def main():
         return ans
 
     if args.qa:
+        with open(args.qa, 'r', encoding='utf-8') as f:
+            lines = f.readlines()  # 读取所有行到列表
         with open(args.qa, 'r', encoding='utf-8') as f, open(args.pred, 'w', encoding='utf-8') as g:
-            for line in f:
+            for line in tqdm(lines, desc="ans", unit="tips", leave=False):
                 ex = json.loads(line)
                 q = ex['question']
                 ans = answer_one(q)

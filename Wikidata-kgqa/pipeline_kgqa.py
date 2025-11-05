@@ -4,6 +4,7 @@ import argparse, json, re, sys
 from pathlib import Path
 from collections import defaultdict
 
+from tqdm import tqdm
 import numpy as np
 import pandas as pd
 from rapidfuzz import process, fuzz
@@ -239,8 +240,10 @@ def main():
     # 批量评测模式
     if args.qa:
         Path(args.pred).parent.mkdir(parents=True, exist_ok=True)
+        with open(args.qa, 'r', encoding='utf-8') as f:
+            lines = f.readlines()  # 读取所有行到列表
         with open(args.qa, 'r', encoding='utf-8') as f, open(args.pred,'w',encoding='utf-8') as g:
-            for line in f:
+            for line in tqdm(lines, desc="ans", unit="tips",leave=False):
                 ex = json.loads(line)
                 res = answer_one(ex['question'], triples, ent_label, use_zsc=args.use_zsc, max_cand=args.max_cand)
                 out = {"id": ex.get('id'), "question": ex['question'], "pred": res['answer']}
